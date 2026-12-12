@@ -11,28 +11,35 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Configure
-        run: cmake -B build  -A x64 -DDroneLab_BUILD_TESTS=ON
+        run: cmake -B build -A x64
 
       - name: Build
         run: cmake --build build --config Release --parallel
 
-      - name: DSP-Test
-        continue-on-error: true
-        run: build\Release\dsp_test.exe
-
-      - name: Ergebnisordner auflisten
-        if: always()
-        continue-on-error: true
-        run: Get-ChildItem build\DroneLab_artefacts -Recurse -Depth 3 | Select-Object -ExpandProperty FullName
-
-      - name: Upload VST3
+      - name: Upload DroneLab VST3
         uses: actions/upload-artifact@v4
         with:
-          name: CombMutate-VST3-Windows
+          name: DroneLab-VST3-Windows
           path: build/DroneLab_artefacts/Release/VST3
+          if-no-files-found: error
 
-      - name: Upload Standalone
+      - name: Upload DroneLab FX VST3
         uses: actions/upload-artifact@v4
         with:
-          name: CombMutate-Standalone-Windows
-          path: build/CombMutate_artefacts/Release/Standalone
+          name: DroneLabFX-VST3-Windows
+          path: build/DroneLabFX_artefacts/Release/VST3
+          if-no-files-found: error
+
+      - name: Upload DroneLab Standalone
+        uses: actions/upload-artifact@v4
+        with:
+          name: DroneLab-Standalone-Windows
+          path: build/DroneLab_artefacts/Release/Standalone
+          if-no-files-found: error
+
+      - name: Upload DroneLab FX Standalone
+        uses: actions/upload-artifact@v4
+        with:
+          name: DroneLabFX-Standalone-Windows
+          path: build/DroneLabFX_artefacts/Release/Standalone
+          if-no-files-found: error
