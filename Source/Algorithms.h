@@ -1,247 +1,226 @@
 #pragma once
 
 #include "Algorithm.h"
-#include <vector>
-#include <algorithm>
+#include "Dsp.h"
 
 namespace vhx
 {
     //==========================================================================
-    // 1) Detune Bank: 6 detuned voices, scan = sine -> tri -> saw -> pulse,
-    //    seed = detune/pan pattern, fuse = collapses the spread, morph = stereo width,
-    //    crossMod = FM from neighbouring voice, random = slow pitch drift.
-    class DetuneBank : public Algorithm
+    // Slot 1: two analogue-style oscillators (carrier + modulator).
+    //  WARP  CCW: exponential FM of the carrier       CW: ring modulation
+    //  SPAN  modulator tuning relative to the carrier
+    //  MORPH carrier waveform (pulse - saw - sine)    SCAN modulator waveform
+    //  FUSE  CCW: stereo chorus                       CW: filter resonance
+    class DualOsc : public Algorithm
     {
     public:
-        const char* getName() const override { return "Detune Bank"; }
+        const char* getName() const override { return "1  Dual Osc"; }
 
-        void reset() override
+        void prepare(double s, int mb) override { chorus.prepare((float) s); Algorithm::prepare(s, mb); }
+        void reset() override { phC = phM = 0.0f; chorus.reset(); }
+
+        float procDiffusion() const override { return 0.15f; } // metallic delay structure
+        float resoBoost(const AlgoParams& p) const override { const float f = 2.0f * p.fuse - 1.0f; return f > 0.0f ? f * 0.8f : 0.0f; }
+
+        void process(float* outL, float* outR, int n, const AlgoParams& p) override
         {
-            for (int i = 0; i < N; ++i) { phase[i] = (float) i / (float) N; drift[i] = 0.0f; driftTarget[i] = 0.0f; prevOut[i] = 0.0f; }
-            lastSeed = -1.0f;
-            driftCounter = 0;
-        }
-
-        void process(const float*, const float*, float* outL, float* outR, int n, const AlgoParams& p) override
-        {
-            if (p.seed != lastSeed)
-            {
-                lastSeed = p.seed;
-                const uint32_t s = util::seedToInt(p.seed);
-                for (int i = 0; i < N; ++i)
-                {
-                    offs[i] = util::hash01(s * 31u + (uint32_t) i * 7u + 1u) * 2.0f - 1.0f;
-                    pan[i]  = util::hash01(s * 57u + (uint32_t) i * 13u + 5u) * 2.0f - 1.0f;
-                }
-            }
-
-            const float spreadCents = p.detune * 60.0f * (1.0f - p.fuse);
-            const float scanPos = p.scan * 3.0f;
-            const int s0 = std::min((int) scanPos, 2);
-            const float sf = scanPos - (float) s0;
-            const float fmAmt = p.crossMod * 0.5f;
+            const float ratio = std::exp2((p.span - 0.5f) * 3.0f);
+            const float w = 2.0f * p.warp - 1.0f;
+            const float expAmt = w < 0.0f ? -w : 0.0f;
+            const float ring = w > 0.0f ? w : 0.0f;
+            const float fz = 2.0f * p.fuse - 1.0f;
+            const float chMix = fz < 0.0f ? -fz : 0.0f;
 
             for (int k = 0; k < n; ++k)
             {
-                if (--driftCounter <= 0)
+                const float dtM = std::min(p.freq * ratio / sr, 0.45f);
+                const float m = util::scanWave(phM, dtM, p.scan);
+
+                const float fc = p.freq * std::exp2(m * expAmt * 2.0f);
+                const float dtC = std::min(fc / sr, 0.45f);
+                const float c = util::scanWave(phC, dtC, p.morph);
+
+                phM += dtM; if (phM >= 1.0f) phM -= 1.0f;
+                phC += dtC; if (phC >= 1.0f) phC -= 1.0f;
+
+                const float o = c * (1.0f - ring) + c * m * 1.4f * ring;
+                float l = o * 0.5f, r = l;
+                chorus.process(l, r, chMix);
+                outL[k] = l; outR[k] = r;
+            }
+        }
+
+    private:
+        float phC = 0.0f, phM = 0.0f;
+        Chorus chorus;
+    };
+
+    //==========================================================================
+    // Slot 2: dynamic waveshaping oscillator pair (modulator -> shaped carrier).
+    //  WARP  CCW: modulation index + modulator feedback   CW: modulation index + carrier feedback
+    //  SPAN  carrier frequency (CW additionally spreads left/right)
+    //  MORPH waveshape scan        SCAN randomises the waveshape set
+    //  FUSE  CCW: audio-rate delay modulation              CW: saturation
+    class WaveshaperPair : public Algorithm
+    {
+    public:
+        const char* getName() const override { return "2  Waveshaper Pair"; }
+
+        void reset() override { phM = 0.0f; phC[0] = phC[1] = 0.0f; prevM = 0.0f; prevC[0] = prevC[1] = 0.0f; }
+
+        float procDiffusion() const override { return 0.85f; } // diffuse structure
+        float procAudioMod(const AlgoParams& p) const override { const float f = 2.0f * p.fuse - 1.0f; return f < 0.0f ? -f : 0.0f; }
+
+        void process(float* outL, float* outR, int n, const AlgoParams& p) override
+        {
+            const float w = 2.0f * p.warp - 1.0f;
+            const float idx = std::abs(w) * 6.0f;
+            const float fbM = w < 0.0f ? -w * 1.2f : 0.0f;
+            const float fbC = w > 0.0f ? w * 1.2f : 0.0f;
+
+            const float ratio = std::exp2((p.span - 0.5f) * 2.0f);
+            const float spread = std::max(0.0f, 2.0f * p.span - 1.0f);
+            const float f[2] = { p.freq * ratio * (1.0f - 0.006f * spread), p.freq * ratio * (1.0f + 0.006f * spread) };
+
+            const float k1 = 0.5f + 2.5f * p.scan;
+            const float k2 = 1.0f + 3.0f * (1.0f - p.scan);
+            const float pos = p.morph * 3.0f;
+            const int s0 = std::min((int) pos, 2);
+            const float sf = pos - (float) s0;
+
+            const float fz = 2.0f * p.fuse - 1.0f;
+            const float sat = fz > 0.0f ? 1.0f + fz * 6.0f : 1.0f;
+            const float satNorm = 1.0f / (1.0f + 0.3f * (sat - 1.0f));
+
+            float* out[2] = { outL, outR };
+
+            for (int k = 0; k < n; ++k)
+            {
+                phM += p.freq / sr; phM -= std::floor(phM);
+                const float m = std::sin(util::twoPi * phM + fbM * prevM);
+                prevM = m;
+
+                for (int c = 0; c < 2; ++c)
                 {
-                    driftCounter = std::max(1, (int) (sr * 0.05f));
-                    for (int i = 0; i < N; ++i)
-                        driftTarget[i] = (util::rand01(rng) * 2.0f - 1.0f) * p.random;
+                    phC[c] += f[c] / sr; phC[c] -= std::floor(phC[c]);
+                    const float th = util::twoPi * phC[c] + idx * m * 0.5f + fbC * prevC[c];
+                    const float sn = std::sin(th);
+                    const float shapes[4] = { sn, std::sin(th + k1 * sn), std::sin(k2 * sn), std::tanh(k1 * 2.0f * sn) };
+                    const float v = shapes[s0] * (1.0f - sf) + shapes[s0 + 1] * sf;
+                    prevC[c] = v;
+                    out[c][k] = 0.5f * std::tanh(sat * v) * satNorm;
+                }
+            }
+        }
+
+    private:
+        float phM = 0.0f, phC[2] {}, prevM = 0.0f, prevC[2] {};
+    };
+
+    //==========================================================================
+    // Slot 3: cluster of six sine oscillators.
+    //  WARP  CCW: phase feedback                           CW: exponential cross-modulation between neighbours
+    //  SPAN  frequency spread (CW also stereo spread)
+    //  MORPH scan through four tuning sets                  SEED randomises the cluster tuning
+    //  SCAN  ring modulation between neighbouring sines
+    //  FUSE  CCW: stereo chorus                             CW: noise modulation of the sines
+    class SineCluster : public Algorithm
+    {
+    public:
+        const char* getName() const override { return "3  Sine Cluster"; }
+
+        void prepare(double s, int mb) override { chorus.prepare((float) s); Algorithm::prepare(s, mb); }
+
+        void reset() override
+        {
+            for (int i = 0; i < N; ++i) { ph[i] = (float) i * 0.137f; prev[i] = 0.0f; nS[i] = 0.0f; nT[i] = 0.0f; }
+            nCtr = 0;
+            chorus.reset();
+        }
+
+        float procDiffusion() const override { return 0.2f; }
+
+        void process(float* outL, float* outR, int n, const AlgoParams& p) override
+        {
+            static const float T[4][N] =
+            {
+                {   0,  0, 12, 12, 19, 24 },
+                {   0,  7, 12, 19, 24, 28 },
+                {   0,  3,  7, 10, 12, 15 },
+                { -12,  0,  7, 14, 19, 26 }
+            };
+
+            const float s = 2.0f * p.span - 1.0f;
+            const float spreadCents = std::abs(s) * 35.0f;
+            const float stereo = std::max(0.0f, s);
+
+            const float w = 2.0f * p.warp - 1.0f;
+            const float fbAmt = w < 0.0f ? -w * 2.5f : 0.0f;
+            const float expAmt = w > 0.0f ? w * 1.5f : 0.0f;
+
+            const float ringMix = p.scan;
+            const float fz = 2.0f * p.fuse - 1.0f;
+            const float chMix = fz < 0.0f ? -fz : 0.0f;
+            const float noiseAmt = fz > 0.0f ? fz : 0.0f;
+
+            const float pos = p.morph * 3.0f;
+            const int j = std::min((int) pos, 2);
+            const float fr = pos - (float) j;
+
+            float ratio[N], gl[N], gr[N];
+            for (int i = 0; i < N; ++i)
+            {
+                const float semi = T[j][i] * (1.0f - fr) + T[j + 1][i] * fr;
+                const float det = util::hash01((uint32_t) (i * 77 + 5)) * 2.0f - 1.0f;
+                const float seedOff = 40.0f * std::sin(util::twoPi * p.seed * (0.7f + 0.31f * (float) i) + (float) i * 2.1f + pos * 1.3f);
+                const float cents = semi * 100.0f + det * spreadCents + seedOff;
+                ratio[i] = std::exp2(cents / 1200.0f);
+
+                const float pan = std::sin((float) i * 2.4f) * stereo;
+                const float ang = (pan * 0.5f + 0.5f) * 1.5707963f;
+                gl[i] = std::cos(ang); gr[i] = std::sin(ang);
+            }
+
+            for (int k = 0; k < n; ++k)
+            {
+                if (--nCtr <= 0)
+                {
+                    nCtr = std::max(1, (int) (sr * 0.02f));
+                    for (int i = 0; i < N; ++i) nT[i] = util::rand01(rng) * 2.0f - 1.0f;
                 }
 
                 float l = 0.0f, r = 0.0f;
+                float last = prev[N - 1];
 
                 for (int i = 0; i < N; ++i)
                 {
-                    drift[i] += (driftTarget[i] - drift[i]) * 0.0005f;
+                    nS[i] += (nT[i] - nS[i]) * 0.002f;
 
-                    const float cents = offs[i] * spreadCents + drift[i] * 20.0f;
-                    const float f = p.freq * std::exp2(cents / 1200.0f);
-                    const float dt = std::min(f / sr, 0.45f);
+                    float f = p.freq * ratio[i] * (1.0f + nS[i] * noiseAmt * 0.04f);
+                    if (expAmt > 0.0f) f *= std::exp2(prev[(i + N - 1) % N] * expAmt);
 
-                    float ph = phase[i] + fmAmt * prevOut[(i + N - 1) % N] * 0.25f;
-                    ph -= std::floor(ph);
+                    ph[i] += f / sr; ph[i] -= std::floor(ph[i]);
+                    const float sg = std::sin(util::twoPi * ph[i] + fbAmt * prev[i]);
+                    prev[i] = sg;
 
-                    const float shapes[4] =
-                    {
-                        std::sin(util::twoPi * ph),
-                        4.0f * std::abs(ph - 0.5f) - 1.0f,
-                        (2.0f * ph - 1.0f) - util::polyBlep(ph, dt),
-                        (ph < 0.5f ? 1.0f : -1.0f) + util::polyBlep(ph, dt)
-                            - util::polyBlep(std::fmod(ph + 0.5f, 1.0f), dt)
-                    };
+                    const float o = sg * (1.0f - ringMix) + sg * last * 1.5f * ringMix;
+                    last = sg;
 
-                    const float w = shapes[s0] * (1.0f - sf) + shapes[s0 + 1] * sf;
-                    prevOut[i] = w;
-
-                    phase[i] += dt;
-                    if (phase[i] >= 1.0f) phase[i] -= 1.0f;
-
-                    const float angle = (pan[i] * p.morph * 0.5f + 0.5f) * 1.5707963f;
-                    l += w * std::cos(angle);
-                    r += w * std::sin(angle);
+                    l += o * gl[i];
+                    r += o * gr[i];
                 }
 
-                outL[k] = l * 0.3f;
-                outR[k] = r * 0.3f;
+                l *= 0.28f; r *= 0.28f;
+                chorus.process(l, r, chMix);
+                outL[k] = l; outR[k] = r;
             }
         }
 
     private:
         static constexpr int N = 6;
-        float phase[N] {}, offs[N] {}, pan[N] {}, drift[N] {}, driftTarget[N] {}, prevOut[N] {};
-        float lastSeed = -1.0f;
-        int driftCounter = 0;
-        uint32_t rng = 12345u;
-    };
-
-    //==========================================================================
-    // 2) FM Drone: one modulator/carrier pair per channel.
-    //    scan = modulator ratio, morph = modulator feedback, crossMod = FM index,
-    //    fuse = L/R modulator cross coupling, detune = L/R pitch offset,
-    //    seed = L/R ratio offset, random = noise on index.
-    class FmDrone : public Algorithm
-    {
-    public:
-        const char* getName() const override { return "FM Drone"; }
-
-        void reset() override
-        {
-            for (int c = 0; c < 2; ++c) { cPhase[c] = 0.0; mPhase[c] = 0.0; mOut[c] = 0.0f; }
-        }
-
-        void process(const float*, const float*, float* outL, float* outR, int n, const AlgoParams& p) override
-        {
-            const float ratio = 0.5f + p.scan * 3.5f;
-            const float ratioSkew = 1.0f + (util::hash01(util::seedToInt(p.seed)) - 0.5f) * 0.02f;
-            const float detCents = p.detune * 30.0f;
-            const float fc[2] = { p.freq * std::exp2(-detCents / 1200.0f),
-                                  p.freq * std::exp2( detCents / 1200.0f) };
-            const float rt[2] = { ratio, ratio * ratioSkew };
-            float* out[2] = { outL, outR };
-
-            for (int k = 0; k < n; ++k)
-            {
-                const float noise = util::rand01(rng) * 2.0f - 1.0f;
-                float newM[2];
-
-                for (int c = 0; c < 2; ++c)
-                {
-                    mPhase[c] += (double) (fc[c] * rt[c] / sr);
-                    mPhase[c] -= std::floor(mPhase[c]);
-
-                    const float cross = mOut[1 - c] * p.fuse * 2.0f;
-                    const float fbk = mOut[c] * p.morph * 2.5f;
-                    newM[c] = std::sin(util::twoPi * (float) mPhase[c] + fbk + cross);
-                }
-
-                for (int c = 0; c < 2; ++c)
-                {
-                    mOut[c] = 0.5f * (mOut[c] + newM[c]); // averaged feedback = more stable
-
-                    cPhase[c] += (double) (fc[c] / sr);
-                    cPhase[c] -= std::floor(cPhase[c]);
-
-                    const float idx = p.crossMod * 8.0f * (1.0f + noise * p.random * 0.5f);
-                    out[c][k] = 0.5f * std::sin(util::twoPi * (float) cPhase[c] + idx * newM[c]);
-                }
-            }
-        }
-
-    private:
-        double cPhase[2] {}, mPhase[2] {};
-        float mOut[2] {};
-        uint32_t rng = 2463534242u;
-    };
-
-    //==========================================================================
-    // 3) Comb Feedback: pitched feedback comb per channel, excited by input audio
-    //    and a short noise burst on every gate-on.
-    //    morph = feedback, scan = damping brightness, fuse = L/R cross feedback,
-    //    crossMod = LFO delay modulation, detune = L/R pitch offset,
-    //    seed = L/R delay skew, random = noise modulation of delay.
-    class CombFeedback : public Algorithm
-    {
-    public:
-        const char* getName() const override { return "Comb Feedback"; }
-
-        void prepare(double sampleRate, int maxBlock) override
-        {
-            for (auto& b : buf) b.assign((size_t) kSize, 0.0f);
-            Algorithm::prepare(sampleRate, maxBlock);
-        }
-
-        void reset() override
-        {
-            for (auto& b : buf) std::fill(b.begin(), b.end(), 0.0f);
-            w = 0; lp[0] = lp[1] = 0.0f; prevGate = false; burst = 0; lfoPh = 0.0f;
-        }
-
-        void process(const float* inL, const float* inR, float* outL, float* outR, int n, const AlgoParams& p) override
-        {
-            if (p.gate && ! prevGate) burst = (int) (sr * 0.003f);
-            prevGate = p.gate;
-
-            const float skew = 1.0f + (util::hash01(util::seedToInt(p.seed)) - 0.5f) * 0.1f;
-            const float detCents = p.detune * 20.0f;
-            const float baseD[2] =
-            {
-                sr / (p.freq * std::exp2(-detCents / 1200.0f)),
-                sr / (p.freq * skew * std::exp2(detCents / 1200.0f))
-            };
-
-            const float fb = p.morph * 0.97f;
-            const float a = 0.02f + 0.98f * p.scan;
-            const float* in[2] = { inL, inR };
-            float* out[2] = { outL, outR };
-
-            for (int k = 0; k < n; ++k)
-            {
-                lfoPh += 0.3f / sr;
-                lfoPh -= std::floor(lfoPh);
-                const float lfo = std::sin(util::twoPi * lfoPh);
-                const float noise = util::rand01(rng) * 2.0f - 1.0f;
-
-                float y[2];
-                for (int c = 0; c < 2; ++c)
-                {
-                    float d = baseD[c] * (1.0f + lfo * p.crossMod * 0.01f + noise * p.random * 0.0005f);
-                    d = std::min(std::max(d, 2.0f), (float) (kSize - 4));
-
-                    const float rp = (float) w - d;
-                    const float fl = std::floor(rp);
-                    const float fr = rp - fl;
-                    const int i0 = ((int) fl) & kMask;
-                    const int i1 = (i0 + 1) & kMask;
-                    y[c] = buf[c][(size_t) i0] * (1.0f - fr) + buf[c][(size_t) i1] * fr;
-                }
-
-                float exc = 0.0f;
-                if (burst > 0) { exc = (util::rand01(rng) * 2.0f - 1.0f) * 0.5f; --burst; }
-
-                for (int c = 0; c < 2; ++c)
-                {
-                    const float fbIn = y[c] * (1.0f - p.fuse) + y[1 - c] * p.fuse;
-                    const float x = in[c][k] + exc + fbIn * fb;
-                    lp[c] += a * (x - lp[c]);
-                    buf[c][(size_t) w] = std::tanh(lp[c]);
-                    out[c][k] = y[c] * 0.8f;
-                }
-
-                w = (w + 1) & kMask;
-            }
-        }
-
-    private:
-        static constexpr int kSize = 1 << 16;
-        static constexpr int kMask = kSize - 1;
-        std::vector<float> buf[2];
-        int w = 0;
-        float lp[2] {};
-        bool prevGate = false;
-        int burst = 0;
-        float lfoPh = 0.0f;
-        uint32_t rng = 88172645u;
+        float ph[N] {}, prev[N] {}, nS[N] {}, nT[N] {};
+        int nCtr = 0;
+        uint32_t rng = 777u;
+        Chorus chorus;
     };
 }

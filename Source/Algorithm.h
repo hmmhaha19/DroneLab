@@ -5,18 +5,16 @@
 
 namespace vhx
 {
-    // Parameters shared by all algorithms. Each algorithm interprets them in its own way.
+    // Panel parameters seen by the generator algorithms (all 0..1, bipolar ones have 0.5 as neutral).
     struct AlgoParams
     {
-        float seed = 0.5f;      // 0..1  random state / pattern
-        float scan = 0.5f;      // 0..1  timbre position
-        float morph = 0.5f;     // 0..1  structure blend
-        float fuse = 0.0f;      // 0..1  coupling between voices / channels
-        float crossMod = 0.0f;  // 0..1  cross modulation depth
-        float detune = 0.3f;    // 0..1  detune / spread
-        float random = 0.0f;    // 0..1  random modulation
-        float freq = 55.0f;     // Hz    from MIDI note
-        bool gate = false;      // note / drone gate
+        float seed = 0.5f;   // manual randomisation scan
+        float scan = 0.5f;   // algorithm-specific timbre / randomisation scan
+        float morph = 0.5f;  // generator timbral scan
+        float fuse = 0.5f;   // algorithm-dependent, bipolar (CCW / CW behaviours)
+        float warp = 0.5f;   // cross-modulation type/amount, bipolar
+        float span = 0.5f;   // oscillator spread / tuning, bipolar
+        float freq = 55.0f;  // BASIS: root frequency in Hz
     };
 
     namespace util
@@ -47,9 +45,26 @@ namespace vhx
             return 0.0f;
         }
 
-        inline uint32_t seedToInt(float seed) { return (uint32_t) (seed * 65535.0f) + 1u; }
+        inline float wrap01(float x) { return x - std::floor(x); }
+
+        // pulse(0) -> saw(0.5) -> sine(1) waveform scan
+        inline float scanWave(float ph, float dt, float pos)
+        {
+            const float sine = std::sin(twoPi * ph);
+            const float saw = (2.0f * ph - 1.0f) - polyBlep(ph, dt);
+            if (pos >= 0.5f)
+            {
+                const float t = (pos - 0.5f) * 2.0f;
+                return saw * (1.0f - t) + sine * t;
+            }
+            const float pulse = (ph < 0.5f ? 1.0f : -1.0f) + polyBlep(ph, dt) - polyBlep(wrap01(ph + 0.5f), dt);
+            const float t = pos * 2.0f;
+            return pulse * (1.0f - t) + saw * t;
+        }
     }
 
+    // A generator algorithm. Produces the stereo oscillator signal only;
+    // filter, VCA and the delay/reverb processor are shared and live in the plugin.
     class Algorithm
     {
     public:
@@ -59,10 +74,12 @@ namespace vhx
         virtual void reset() {}
         virtual const char* getName() const = 0;
 
-        // inL/inR: external audio input (silence if no input bus is active).
-        virtual void process(const float* inL, const float* inR,
-                             float* outL, float* outR,
-                             int numSamples, const AlgoParams& p) = 0;
+        virtual void process(float* outL, float* outR, int numSamples, const AlgoParams& p) = 0;
+
+        // hints for the shared stages
+        virtual float procDiffusion() const { return 0.25f; }                        // 0 = metallic "dungeon", 1 = diffuse "reflekta"
+        virtual float procAudioMod(const AlgoParams&) const { return 0.0f; }         // audio-rate delay modulation
+        virtual float resoBoost(const AlgoParams&) const { return 0.0f; }            // extra filter resonance
 
     protected:
         float sr = 44100.0f;

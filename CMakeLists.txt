@@ -28,7 +28,11 @@ function(drone_target NAME SYNTH CODE)
         Source/Algorithm.h
         Source/Algorithms.h
         Source/PluginProcessor.h
-        Source/PluginProcessor.cpp)
+        Source/PluginProcessor.cpp
+        Source/PluginEditor.h
+        Source/PluginEditor.cpp
+        Source/Handschrift.h
+        Source/Dsp.h)
 
     target_compile_features(${NAME} PRIVATE cxx_std_17)
 

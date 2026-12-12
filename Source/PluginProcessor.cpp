@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include "PluginEditor.h"
 
 using APVTS = juce::AudioProcessorValueTreeState;
 
@@ -15,17 +16,26 @@ APVTS::ParameterLayout DroneLabProcessor::createLayout()
     };
 
     params.push_back(std::make_unique<AudioParameterChoice>(ParameterID { "algo", 1 }, "Algorithm",
-                     StringArray { "Detune Bank", "FM Drone", "Comb Feedback" }, 0));
+                     StringArray { "1  Dual Osc", "2  Waveshaper Pair", "3  Sine Cluster",
+                                   "4  (empty)", "5  (empty)", "6  (empty)",
+                                   "7  (empty)", "8  (empty)", "9  (empty)" }, 0));
 
-    f01("seed", "Seed", 0.5f);
-    f01("scan", "Scan", 0.5f);
+    // generator panel parameters (bipolar ones are neutral at 0.5)
+    f01("seed",  "Seed",  0.5f);
+    f01("scan",  "Scan",  0.5f);
     f01("morph", "Morph", 0.5f);
-    f01("fuse", "Fuse", 0.0f);
-    f01("crossmod", "Cross Mod", 0.2f);
-    f01("detune", "Detune", 0.3f);
-    f01("random", "Random", 0.0f);
+    f01("fuse",  "Fuse",  0.35f);
+    f01("warp",  "Warp",  0.35f);
+    f01("span",  "Span",  0.5f);
 
-    params.push_back(std::make_unique<AudioParameterFloat>(ParameterID { "cutoff", 1 }, "Cutoff",
+    // processor
+    f01("mix",  "Mix",  0.45f);
+    f01("feed", "Feed", 0.3f);
+    f01("cell", "Cell", 0.56f);
+    f01("time", "Time", 0.45f);
+
+    // filter ("Field")
+    params.push_back(std::make_unique<AudioParameterFloat>(ParameterID { "cutoff", 1 }, "Field (Cutoff)",
                      NormalisableRange<float>(20.0f, 20000.0f, 0.01f, 0.3f), 8000.0f));
     f01("reso", "Resonance", 0.1f);
     params.push_back(std::make_unique<AudioParameterChoice>(ParameterID { "ftype", 1 }, "Filter Type",
@@ -37,8 +47,12 @@ APVTS::ParameterLayout DroneLabProcessor::createLayout()
                      NormalisableRange<float>(0.001f, 10.0f, 0.001f, 0.4f), 0.5f));
     params.push_back(std::make_unique<AudioParameterBool>(ParameterID { "drone", 1 }, "Drone (VCA open)", true));
 
-    params.push_back(std::make_unique<AudioParameterFloat>(ParameterID { "pitch", 1 }, "Pitch (Note)",
-                     NormalisableRange<float>(12.0f, 96.0f, 0.01f), 33.0f));
+    // Basis: one global root note (octave 1: C1..B1) for ALL algorithms,
+    // plus a tune control spanning exactly 2 octaves above it.
+    params.push_back(std::make_unique<AudioParameterChoice>(ParameterID { "root", 1 }, "Root Note",
+                     StringArray { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }, 9));
+    params.push_back(std::make_unique<AudioParameterFloat>(ParameterID { "tune", 1 }, "Basis (2 Oct)",
+                     NormalisableRange<float>(0.0f, 24.0f, 0.01f), 0.0f));
 
     f01("drive", "Drive", 0.2f);
     params.push_back(std::make_unique<AudioParameterFloat>(ParameterID { "outgain", 1 }, "Output (dB)",
@@ -54,27 +68,31 @@ DroneLabProcessor::DroneLabProcessor()
                          .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
       apvts(*this, nullptr, "STATE", createLayout())
 {
-    algos.push_back(std::make_unique<vhx::DetuneBank>());
-    algos.push_back(std::make_unique<vhx::FmDrone>());
-    algos.push_back(std::make_unique<vhx::CombFeedback>());
+    algos.push_back(std::make_unique<vhx::DualOsc>());
+    algos.push_back(std::make_unique<vhx::WaveshaperPair>());
+    algos.push_back(std::make_unique<vhx::SineCluster>());
 
-    pAlgo     = apvts.getRawParameterValue("algo");
-    pSeed     = apvts.getRawParameterValue("seed");
-    pScan     = apvts.getRawParameterValue("scan");
-    pMorph    = apvts.getRawParameterValue("morph");
-    pFuse     = apvts.getRawParameterValue("fuse");
-    pCrossMod = apvts.getRawParameterValue("crossmod");
-    pDetune   = apvts.getRawParameterValue("detune");
-    pRandom   = apvts.getRawParameterValue("random");
-    pCutoff   = apvts.getRawParameterValue("cutoff");
-    pReso     = apvts.getRawParameterValue("reso");
-    pFType    = apvts.getRawParameterValue("ftype");
-    pAttack   = apvts.getRawParameterValue("attack");
-    pRelease  = apvts.getRawParameterValue("release");
-    pDrone    = apvts.getRawParameterValue("drone");
-    pDrive    = apvts.getRawParameterValue("drive");
-    pOutGain  = apvts.getRawParameterValue("outgain");
-    pPitch    = apvts.getRawParameterValue("pitch");
+    pAlgo    = apvts.getRawParameterValue("algo");
+    pSeed    = apvts.getRawParameterValue("seed");
+    pScan    = apvts.getRawParameterValue("scan");
+    pMorph   = apvts.getRawParameterValue("morph");
+    pFuse    = apvts.getRawParameterValue("fuse");
+    pWarp    = apvts.getRawParameterValue("warp");
+    pSpan    = apvts.getRawParameterValue("span");
+    pMix     = apvts.getRawParameterValue("mix");
+    pFeed    = apvts.getRawParameterValue("feed");
+    pCell    = apvts.getRawParameterValue("cell");
+    pTime    = apvts.getRawParameterValue("time");
+    pCutoff  = apvts.getRawParameterValue("cutoff");
+    pReso    = apvts.getRawParameterValue("reso");
+    pFType   = apvts.getRawParameterValue("ftype");
+    pAttack  = apvts.getRawParameterValue("attack");
+    pRelease = apvts.getRawParameterValue("release");
+    pDrone   = apvts.getRawParameterValue("drone");
+    pDrive   = apvts.getRawParameterValue("drive");
+    pOutGain = apvts.getRawParameterValue("outgain");
+    pTune    = apvts.getRawParameterValue("tune");
+    pRoot    = apvts.getRawParameterValue("root");
 
     heldNotes.reserve(128);
 }
@@ -92,6 +110,8 @@ void DroneLabProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     for (auto& a : algos)
         a->prepare(sampleRate, samplesPerBlock);
+
+    delay.prepare(sampleRate);
 
     juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) samplesPerBlock, 2 };
     filter.prepare(spec);
@@ -111,12 +131,24 @@ void DroneLabProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 }
 
 //==============================================================================
+float DroneLabProcessor::rootFreq() const
+{
+    const float midi = 24.0f + (float) juce::roundToInt(pRoot->load()); // C1..B1
+    return 440.0f * std::pow(2.0f, (midi - 69.0f) / 12.0f);
+}
+
 void DroneLabProcessor::handleMidi(const juce::MidiMessage& m)
 {
     auto updateFreq = [this]
     {
         if (! heldNotes.empty())
-            currentFreq = 440.0f * std::pow(2.0f, ((float) heldNotes.back() - 69.0f) / 12.0f);
+        {
+            // fold the played note into the 2-octave window above the root (pitch class is kept)
+            int s = heldNotes.back() - (24 + juce::roundToInt(pRoot->load()));
+            while (s < 0)  s += 12;
+            while (s > 24) s -= 12;
+            currentFreq = rootFreq() * std::pow(2.0f, (float) s / 12.0f);
+        }
     };
 
     if (m.isNoteOn())
@@ -146,35 +178,55 @@ void DroneLabProcessor::renderSegment(float* outL, float* outR, const float* inL
 
     adsr.setParameters({ juce::jmax(0.001f, pAttack->load()), 0.05f, 1.0f, juce::jmax(0.001f, pRelease->load()) });
 
-    // --- source (algorithm)
-    const int algoIdx = juce::jlimit(0, (int) algos.size() - 1, juce::roundToInt(pAlgo->load()));
-    if (algoIdx != currentAlgo) { currentAlgo = algoIdx; algos[(size_t) currentAlgo]->reset(); }
-
+    // --- panel parameters for the generator
     vhx::AlgoParams p;
-    p.seed     = pSeed->load();
-    p.scan     = pScan->load();
-    p.morph    = pMorph->load();
-    p.fuse     = pFuse->load();
-    p.crossMod = pCrossMod->load();
-    p.detune   = pDetune->load();
-    p.random   = pRandom->load();
-    // MIDI note while held (or in release); otherwise the Pitch parameter
+    p.seed  = pSeed->load();
+    p.scan  = pScan->load();
+    p.morph = pMorph->load();
+    p.fuse  = pFuse->load();
+    p.warp  = pWarp->load();
+    p.span  = pSpan->load();
+
+    // MIDI note while held (or in release); otherwise Root + Basis (always within 2 octaves)
     const bool useNote = ! heldNotes.empty() || (adsr.isActive() && ! vcaGate);
-    p.freq     = useNote ? currentFreq
-                         : 440.0f * std::pow(2.0f, (pPitch->load() - 69.0f) / 12.0f);
-    p.gate     = vcaGate;
+    p.freq = useNote ? currentFreq : rootFreq() * std::pow(2.0f, pTune->load() / 12.0f);
 
-    algos[(size_t) currentAlgo]->process(inL, inR, outL, outR, n, p);
+    // --- generator (slot 1..9; empty slots only pass the external input through)
+    const int slot = juce::jlimit(0, 8, juce::roundToInt(pAlgo->load()));
+    if (slot != currentAlgo)
+    {
+        currentAlgo = slot;
+        if (currentAlgo < (int) algos.size())
+            algos[(size_t) currentAlgo]->reset();
+    }
 
-    // --- filter -> VCA
+    vhx::Algorithm* algo = currentAlgo < (int) algos.size() ? algos[(size_t) currentAlgo].get() : nullptr;
+
+    if (algo != nullptr)
+    {
+        algo->process(outL, outR, n, p);
+    }
+    else
+    {
+        juce::FloatVectorOperations::clear(outL, n);
+        juce::FloatVectorOperations::clear(outR, n);
+    }
+
+    // external audio is mixed with the generator before the filter
+    juce::FloatVectorOperations::add(outL, inL, n);
+    juce::FloatVectorOperations::add(outR, inR, n);
+
+    // --- filter (Field) -> VCA
     switch (juce::roundToInt(pFType->load()))
     {
         case 1:  filter.setType(juce::dsp::StateVariableTPTFilterType::bandpass); break;
         case 2:  filter.setType(juce::dsp::StateVariableTPTFilterType::highpass); break;
         default: filter.setType(juce::dsp::StateVariableTPTFilterType::lowpass);  break;
     }
+
+    const float reso = juce::jlimit(0.0f, 1.0f, pReso->load() + (algo != nullptr ? algo->resoBoost(p) : 0.0f));
     filter.setCutoffFrequency(pCutoff->load());
-    filter.setResonance(0.707f + pReso->load() * 7.0f);
+    filter.setResonance(0.707f + reso * 7.0f);
 
     for (int i = 0; i < n; ++i)
     {
@@ -183,7 +235,18 @@ void DroneLabProcessor::renderSegment(float* outL, float* outR, const float* inL
         outR[i] = filter.processSample(1, outR[i]) * g;
     }
 
-    // --- processor stage: oversampled soft saturation + output level
+    // --- processor: feedback delay network with frequency shifters
+    vhx::DelayProcessor::Params dp;
+    dp.time      = pTime->load();
+    dp.seed      = pSeed->load();
+    dp.feed      = pFeed->load();
+    dp.cell      = pCell->load();
+    dp.mix       = pMix->load();
+    dp.diffusion = algo != nullptr ? algo->procDiffusion() : 0.25f;
+    dp.audioMod  = algo != nullptr ? algo->procAudioMod(p) : 0.0f;
+    delay.process(outL, outR, n, dp);
+
+    // --- output stage: oversampled soft saturation + level
     const float drive = 1.0f + pDrive->load() * 9.0f;
     const float norm = 1.0f / std::sqrt(drive);
     const float outGain = juce::Decibels::decibelsToGain(pOutGain->load());
@@ -244,12 +307,13 @@ void DroneLabProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
         renderSegment(outL + pos, outR + pos, inL + pos, inR + pos, n - pos);
 
     midi.clear();
+    outLevel.store(buffer.getMagnitude(0, n));
 }
 
 //==============================================================================
 juce::AudioProcessorEditor* DroneLabProcessor::createEditor()
 {
-    return new juce::GenericAudioProcessorEditor(*this);
+    return new DroneLabEditor(*this);
 }
 
 void DroneLabProcessor::getStateInformation(juce::MemoryBlock& destData)
