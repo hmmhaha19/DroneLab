@@ -32,10 +32,11 @@ public:
         return "DroneLab";
 #endif
     }
+
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 2.0; }
+    double getTailLengthSeconds() const override { return 5.0; }
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -47,15 +48,18 @@ public:
     void setStateInformation(const void* data, int sizeInBytes) override;
 
     juce::AudioProcessorValueTreeState apvts;
+    std::atomic<float> outLevel { 0.0f };
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     void handleMidi(const juce::MidiMessage& m);
+    float rootFreq() const;
     void renderSegment(float* outL, float* outR, const float* inL, const float* inR, int n);
 
     std::vector<std::unique_ptr<vhx::Algorithm>> algos;
     int currentAlgo = 0;
 
+    vhx::DelayProcessor delay;
     juce::dsp::StateVariableTPTFilter<float> filter;
     juce::ADSR adsr;
     std::unique_ptr<juce::dsp::Oversampling<float>> oversampler;
@@ -66,9 +70,8 @@ private:
     bool vcaGate = false;
     bool adsrOn = false;
 
-    // cached parameter pointers
-    std::atomic<float> *pAlgo, *pSeed, *pScan, *pMorph, *pFuse, *pCrossMod, *pDetune, *pRandom,
-                       *pCutoff, *pReso, *pFType, *pAttack, *pRelease, *pDrone, *pDrive, *pOutGain, *pPitch;
+    std::atomic<float> *pAlgo, *pSeed, *pScan, *pMorph, *pFuse, *pWarp, *pSpan, *pMix, *pFeed, *pCell, *pTime,
+                       *pCutoff, *pReso, *pFType, *pAttack, *pRelease, *pDrone, *pDrive, *pOutGain, *pTune, *pRoot;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(DroneLabProcessor)
 };
