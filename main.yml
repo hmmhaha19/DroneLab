@@ -1,0 +1,40 @@
+name: Build Windows
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Ergebnisordner auflisten
+        if: always()
+        continue-on-error: true
+        run: Get-ChildItem build -Recurse -Depth 4 -Filter *_artefacts | Select-Object -ExpandProperty FullName
+
+      - name: Upload DroneLab VST3 (Synth)
+        uses: actions/upload-artifact@v4
+        with:
+          name: DroneLab-VST3-Windows
+          path: build/DroneLab_artefacts/Release/VST3
+
+      - name: Upload DroneLab FX VST3 (Effekt)
+        uses: actions/upload-artifact@v4
+        with:
+          name: DroneLabFX-VST3-Windows
+          path: build/DroneLabFX_artefacts/Release/VST3
+
+      - name: Upload Standalone
+        uses: actions/upload-artifact@v4
+        with:
+          name: DroneLab-Standalone-Windows
+          path: build/DroneLab_artefacts/Release/Standalone
